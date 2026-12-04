@@ -26,8 +26,14 @@ any DLNA renderer that browses media servers.
 - Codec detection with ffprobe: passed through when the speakers play it
   (`mp3` by default), otherwise transcoded to MP3 (256 kbps by default).
   Either can be forced per station.
-- Reconnects when the source drops, for as long as a speaker listens. ffmpeg
-  only runs while someone is listening.
+- Reconnects when the source drops or stalls, for as long as a speaker
+  listens. ffmpeg only runs while someone is listening.
+- Speakers on the same station share one connection to the source (one
+  stream on a personal / patron account, however many speakers play).
+- A buffer against choppy sound: the last 8 seconds of each station are kept
+  and sent at once to a speaker that starts playing, so it begins with a full
+  reserve against Wi-Fi hiccups and clock drift. Playback doesn't start later,
+  but it runs about that much behind live.
 - A status page, `/status.json`, with what each speaker is playing: station,
   stream URL, the source format (codec, profile, bitrate, sample rate,
   channels) and whether it is transcoded. Handy for Home Assistant sensors.
@@ -92,6 +98,8 @@ stations:
 | `DLNA_RADIO_BITRATE` | `256k` | MP3 bitrate when transcoding |
 | `DLNA_RADIO_PASSTHROUGH` | `mp3` | Codecs served as they are (`mp3`, `flac`) |
 | `DLNA_RADIO_FOLDER` | `Stacje` | Name of the folder with the stations |
+| `DLNA_RADIO_BUFFER` | `8` | Seconds of audio a speaker gets at once when it starts (and plays behind live); `0` turns it off |
+| `DLNA_RADIO_LINGER` | `30` | Seconds the source stays open after the last speaker stops, so a restart gets the buffer too |
 | `DLNA_RADIO_DEBUG` | | `1` logs every request |
 
 ## Status for Home Assistant
@@ -106,10 +114,14 @@ keyed by IP:
              "channels": 2, "channel_layout": "stereo", "icy_name": "Radio 357",
              "icy_genre": null, "summary": "HE-AAC 128 kb/s 44.1 kHz stereo"},
   "transcoded": true, "output": {"codec": "mp3", "mime": "audio/mpeg", "bitrate": 256},
-  "since": "2026-11-14T13:47:08+0000"}}}
+  "since": "2026-11-14T13:47:08+0000", "buffer_bytes": 256000}},
+ "streams": [{"station": "Radio 357 (AAC)", "id": "r357-aac", "players": 1,
+              "buffered_seconds": 8.0, "restarts": 0}]}
 ```
 
 `bitrate` is in kbit/s: the station's `icy-br` header, or ffprobe's estimate.
+`streams` lists the open sources: the station, how many speakers share it,
+how many seconds are buffered and how often ffmpeg was restarted.
 A REST sensor in Home Assistant:
 
 ```yaml
@@ -156,6 +168,10 @@ głośnik z Home Assistanta.
 
 - Strumienie w formacie, którego MusicCast nie obsługuje (np. HE-AAC), są
   przerabiane w locie na MP3 256 kb/s. Strumienie MP3 idą bez zmian.
+- Głośniki grające tę samą stację korzystają z jednego połączenia ze źródłem.
+  Ostatnie 8 sekund (`DLNA_RADIO_BUFFER`) jest wysyłane od razu głośnikowi,
+  który zaczyna grać, więc ma zapas na wypadek zakłóceń Wi-Fi. Granie nie
+  startuje później, ale idzie tyle za transmisją na żywo.
 - Stacje dodaje się na stronie `http://<ip-serwera>:8357/` albo w pliku
   `config/stations.yaml`. Zmiany działają bez restartu.
 - Kontener musi mieć własny adres w sieci LAN (macvlan) albo działać w trybie

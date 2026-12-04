@@ -9,6 +9,10 @@ The codec of each stream is detected with ffprobe. Codecs the renderers play
 else (e.g. HE-AAC, which MusicCast can't decode) is transcoded to MP3 by
 ffmpeg. A station can force either way with ``transcode: true|false``.
 
+Players listening to the same station share one ffmpeg (and one connection to
+the source). The last DLNA_RADIO_BUFFER seconds are kept and sent at once to a
+player that joins, so its buffer starts full.
+
 Configuration (environment):
     DLNA_RADIO_CONFIG       stations file (default /config/stations.yaml)
     DLNA_RADIO_PORT         HTTP port (default 8357)
@@ -16,6 +20,10 @@ Configuration (environment):
     DLNA_RADIO_BITRATE      MP3 bitrate when transcoding (default 256k)
     DLNA_RADIO_PASSTHROUGH  codecs served as they are (default mp3; also: flac)
     DLNA_RADIO_FOLDER       name of the folder with the stations (default Stacje)
+    DLNA_RADIO_BUFFER       seconds of audio a player gets at once when it starts
+                            (default 8; it then plays that much behind live)
+    DLNA_RADIO_LINGER       seconds a station's source stays open after the last
+                            player stops (default 30)
     DLNA_RADIO_DEBUG        1 for debug logging
 
 Stations file:
@@ -37,6 +45,7 @@ IP) with the station, its URL and the format of the source and the output.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 from email.utils import formatdate
 import hashlib
@@ -72,6 +81,14 @@ MAX_FAILURES = 6
 CODEC_TTL = 6 * 3600
 FOLDER = "stations"
 FOLDER_TITLE = os.environ.get("DLNA_RADIO_FOLDER", "Stacje")
+# Seconds of audio kept per station and sent at once to a player that starts
+# listening, so it has a reserve against network hiccups and clock drift.
+BUFFER = float(os.environ.get("DLNA_RADIO_BUFFER", "8"))
+# Seconds the source stays open after the last player stops.
+LINGER = float(os.environ.get("DLNA_RADIO_LINGER", "30"))
+STALL = 10  # restart ffmpeg when it sends nothing for this long
+WRITE_TIMEOUT = 30  # drop a player that takes no data for this long
+MAX_PENDING = 8_000_000  # bytes queued for a player that isn't reading
 PASSTHROUGH = {c.strip() for c in os.environ.get("DLNA_RADIO_PASSTHROUGH", "mp3").lower().split(",") if c.strip()}
 
 DEVICE_TYPE = "urn:schemas-upnp-org:device:MediaServer:1"
@@ -280,8 +297,221 @@ def protocol_info(fmt: tuple[str, str, str, str | None]) -> str:
 # ------------------------------------------------------------------- streams
 
 
+_MP3_BITRATES = {
+    1: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+}
+_MP3_RATES = {3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000]}
+
+
+def _mp3_frame_len(data: bytes, pos: int) -> int | None:
+    """Return the length of the MPEG layer III frame at pos, None if there is none."""
+    if pos + 4 > len(data) or data[pos] != 0xFF or data[pos + 1] & 0xE0 != 0xE0:
+        return None
+    version, layer = (data[pos + 1] >> 3) & 3, (data[pos + 1] >> 1) & 3
+    bitrate_idx, rate_idx = data[pos + 2] >> 4, (data[pos + 2] >> 2) & 3
+    if version == 1 or layer != 1 or bitrate_idx in (0, 15) or rate_idx == 3:
+        return None
+    bitrate = _MP3_BITRATES[1 if version == 3 else 2][bitrate_idx] * 1000
+    rate = _MP3_RATES[version][rate_idx]
+    return (144 if version == 3 else 72) * bitrate // rate + ((data[pos + 2] >> 1) & 1)
+
+
+def frame_start(muxer: str, data: bytes) -> int | None:
+    """Return the offset of the first whole frame in data, None if there is none."""
+    if muxer == "mp3":
+        for pos in range(len(data) - 3):
+            size = _mp3_frame_len(data, pos)
+            # A real frame is followed by another one (or by the end of the data).
+            if size and (pos + size >= len(data) - 3 or _mp3_frame_len(data, pos + size)):
+                return pos
+        return None
+    if muxer == "flac":
+        found = [i for i in (data.find(b"\xff\xf8"), data.find(b"\xff\xf9")) if i >= 0]
+        return min(found) if found else None
+    return 0
+
+
+def flac_header_len(data: bytes | bytearray) -> int | None:
+    """Return the length of the FLAC stream header (fLaC + metadata), None if incomplete."""
+    if len(data) < 4:
+        return None
+    if data[:4] != b"fLaC":
+        return 0
+    pos = 4
+    while pos + 4 <= len(data):
+        last, size = data[pos] & 0x80, int.from_bytes(data[pos + 1 : pos + 4], "big")
+        pos += 4 + size
+        if last:
+            return pos if pos <= len(data) else None
+    return None
+
+
+class Listener:
+    """The data waiting to be sent to one player."""
+
+    def __init__(self) -> None:
+        self.chunks: collections.deque[bytes] = collections.deque()
+        self.pending = 0
+        self.ready = asyncio.Event()
+        self.closed: str | None = None  # why the stream ended
+
+    def push(self, data: bytes) -> None:
+        if self.closed:
+            return
+        self.chunks.append(data)
+        self.pending += len(data)
+        if self.pending > MAX_PENDING:
+            self.close("player not reading")
+        self.ready.set()
+
+    def take(self) -> bytes:
+        data = b"".join(self.chunks)
+        self.chunks.clear()
+        self.pending = 0
+        return data
+
+    def close(self, reason: str) -> None:
+        self.closed = self.closed or reason
+        self.ready.set()
+
+
+class Broadcast:
+    """One ffmpeg reading a station, shared by all players listening to it.
+
+    The last BUFFER seconds of output are kept and sent at once to a player
+    that joins, so it starts with a full buffer instead of an empty one.
+    """
+
+    def __init__(self, key: tuple, station: dict[str, Any], args: list[str], muxer: str, kbps: int | None) -> None:
+        self.key, self.station, self.args, self.muxer = key, station, args, muxer
+        # Bytes per second of output, to keep BUFFER seconds of audio even when
+        # the source sends a burst faster than real time. Unknown: by time.
+        self.rate = kbps * 125 if kbps else None
+        self.listeners: set[Listener] = set()
+        self.buffer: collections.deque[tuple[float, bytes]] = collections.deque()
+        self.size = 0
+        self.header = b""  # FLAC stream header, sent first to every player
+        self.restarts = 0
+        self._linger: asyncio.TimerHandle | None = None
+        self.task = asyncio.get_running_loop().create_task(self.run())
+
+    @property
+    def buffered(self) -> float:
+        """Seconds of audio in the buffer."""
+        if self.rate:
+            return self.size / self.rate
+        return time.monotonic() - self.buffer[0][0] if self.buffer else 0.0
+
+    def join(self) -> tuple[Listener, int]:
+        """Add a player; return it and the number of buffered bytes it gets at once."""
+        if self._linger:
+            self._linger.cancel()
+            self._linger = None
+        listener = Listener()
+        data = b"".join(chunk for _, chunk in self.buffer)
+        start = frame_start(self.muxer, data) if data else None
+        burst = data[start:] if start is not None else b""
+        if self.header or burst:
+            listener.push(self.header + burst)
+        self.listeners.add(listener)
+        return listener, len(burst)
+
+    def leave(self, listener: Listener) -> None:
+        self.listeners.discard(listener)
+        if not self.listeners and not self.task.done():
+            # Keep the source open a little, so a player that reconnects (or
+            # another one) starts at once with a full buffer.
+            self._linger = asyncio.get_running_loop().call_later(LINGER, self._expire)
+
+    def _expire(self) -> None:
+        if not self.listeners:
+            _LOGGER.info("%s: no players left, closing the source", self.station["name"])
+            self.task.cancel()
+
+    def _feed(self, chunk: bytes) -> None:
+        now = time.monotonic()
+        self.buffer.append((now, chunk))
+        self.size += len(chunk)
+        while self.buffer and (
+            self.size - len(self.buffer[0][1]) >= BUFFER * self.rate if self.rate else now - self.buffer[0][0] > BUFFER
+        ):
+            self.size -= len(self.buffer.popleft()[1])
+        for listener in self.listeners:
+            listener.push(chunk)
+
+    async def run(self) -> None:
+        """Run ffmpeg, restarting it when the source drops or stalls."""
+        name = self.station["name"]
+        failures = 0
+        try:
+            while failures < MAX_FAILURES:
+                proc = await asyncio.create_subprocess_exec(
+                    *self.args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                )
+                assert proc.stdout and proc.stderr
+                tail: collections.deque[str] = collections.deque(maxlen=3)
+                errors = asyncio.get_running_loop().create_task(self._log_stderr(proc.stderr, tail))
+                header = bytearray() if self.muxer == "flac" else None
+                sent, reason = 0, ""
+                try:
+                    while True:
+                        try:
+                            chunk = await asyncio.wait_for(proc.stdout.read(CHUNK), STALL)
+                        except TimeoutError:
+                            reason = f"no audio for {STALL:g} s"
+                            break
+                        if not chunk:
+                            break
+                        sent += len(chunk)
+                        if sent > 2_000_000:
+                            failures = 0
+                        if header is not None:
+                            header += chunk
+                            if (size := flac_header_len(header)) is None and len(header) < 1_000_000:
+                                continue
+                            self.header = bytes(header[: size or 0])
+                            for listener in self.listeners:
+                                listener.push(self.header)
+                            chunk, header = bytes(header[size or 0 :]), None
+                            if not chunk:
+                                continue
+                        self._feed(chunk)
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                    await proc.wait()
+                    with contextlib.suppress(Exception):
+                        await errors
+                failures += 1
+                self.restarts += 1
+                # Don't give a joining player audio from before the gap.
+                self.buffer.clear()
+                self.size = 0
+                _LOGGER.warning(
+                    "%s: source ended (%s), restarting (%d)", name, reason or (tail and tail[-1]) or "no error", failures
+                )
+                await asyncio.sleep(min(2 * (failures - 1), 10))
+            _LOGGER.error("%s: giving up after %d restarts", name, MAX_FAILURES)
+        finally:
+            for listener in self.listeners:
+                listener.close("source gone")
+            if BROADCASTS.get(self.key) is self:
+                del BROADCASTS[self.key]
+
+    async def _log_stderr(self, stream: asyncio.StreamReader, tail: collections.deque[str]) -> None:
+        """Log ffmpeg's messages as they come (they show reconnects and decoding errors)."""
+        while line := await stream.readline():
+            if text := line.decode(errors="replace").strip():
+                tail.append(text[-300:])
+                _LOGGER.warning("%s: ffmpeg: %s", self.station["name"], text[-300:])
+
+
+BROADCASTS: dict[tuple, Broadcast] = {}
+
+
 async def stream(request: web.Request) -> web.StreamResponse:
-    """Serve a station as MP3, restarting ffmpeg if the source drops."""
+    """Serve a station, sharing one ffmpeg between the players listening to it."""
     STATIONS.load()
     sid = request.match_info["name"].rpartition(".")[0]
     station = STATIONS.stations.get(sid)
@@ -312,52 +542,50 @@ async def stream(request: web.Request) -> web.StreamResponse:
         "output": {"codec": fmt[1], "mime": fmt[2], "bitrate": None if copy else _kbps(BITRATE)},
         "since": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    LISTENERS[request.remote or "?"] = listener
+    remote = request.remote or "?"
+    LISTENERS[remote] = listener
     args = [
-        "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+        "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning",
         "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
-        "-reconnect_delay_max", "10", "-rw_timeout", "20000000",
+        "-reconnect_delay_max", "10", "-rw_timeout", str(int(STALL * 1_000_000)),
         "-i", station["url"], "-vn", "-map", "0:a:0", "-map_metadata", "-1",
         *(["-c:a", "copy"] if copy else ["-c:a", "libmp3lame", "-b:a", BITRATE]),
         # A plain frame stream: no ID3 tag, no Xing header (wrong for live).
         *(["-id3v2_version", "0", "-write_xing", "0"] if fmt[0] == "mp3" else []),
         "-f", fmt[0], "pipe:1",
     ]  # fmt: skip
+    key = (sid, tuple(args))
+    if not (broadcast := BROADCASTS.get(key)):
+        kbps = source.get("bitrate") if copy else _kbps(BITRATE)
+        broadcast = BROADCASTS[key] = Broadcast(key, station, args, fmt[0], kbps)
+    player, burst = broadcast.join()
+    listener["buffer_bytes"] = burst
     response = web.StreamResponse(headers=headers)
-    await response.prepare(request)
+    started, sent, reason = time.monotonic(), 0, "source gone"
     try:
-        return await _pump(station, args, response, request.remote or "?")
+        await response.prepare(request)
+        while True:
+            await player.ready.wait()
+            player.ready.clear()
+            if player.closed and player.closed != "source gone":
+                reason = player.closed
+                break
+            if data := player.take():
+                await asyncio.wait_for(response.write(data), WRITE_TIMEOUT)
+                sent += len(data)
+            elif player.closed:
+                break
+    except (ConnectionError, TimeoutError) as err:
+        reason = "stopped listening" if isinstance(err, ConnectionError) else "write timed out"
     finally:
+        broadcast.leave(player)
+        _LOGGER.info(
+            "%s: %s %s after %d s, %.1f MB (started with %d kB buffered)",
+            station["name"], remote, reason, time.monotonic() - started, sent / 1e6, burst // 1000,
+        )  # fmt: skip
         # A newer request from the same player may have replaced this one.
-        if LISTENERS.get(request.remote or "?") is listener:
-            del LISTENERS[request.remote or "?"]
-
-
-async def _pump(station: dict[str, Any], args: list[str], response: web.StreamResponse, remote: str) -> web.StreamResponse:
-    """Copy ffmpeg's output to the player, restarting ffmpeg when the source drops."""
-    failures = 0
-    while failures < MAX_FAILURES:
-        proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        assert proc.stdout and proc.stderr
-        sent = 0
-        try:
-            while chunk := await proc.stdout.read(CHUNK):
-                await response.write(chunk)
-                sent += len(chunk)
-                if sent > 2_000_000:
-                    failures = 0
-        except (ConnectionError, asyncio.CancelledError):
-            _LOGGER.info("%s: %s stopped listening", station["name"], remote)
-            return response
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-            err = (await proc.stderr.read()).decode(errors="replace").strip()
-            await proc.wait()
-        failures += 1
-        _LOGGER.warning("%s: source ended (%s), restarting (%d)", station["name"], err[-300:] or "no error", failures)
-        await asyncio.sleep(min(2 * failures, 10))
-    _LOGGER.error("%s: giving up after %d restarts", station["name"], MAX_FAILURES)
+        if LISTENERS.get(remote) is listener:
+            del LISTENERS[remote]
     return response
 
 
@@ -371,7 +599,15 @@ def _kbps(value: str) -> int | None:
 
 async def status(_request: web.Request) -> web.Response:
     """Return what is being played to whom, keyed by the player's IP."""
-    return web.json_response({"server": STATIONS.name, "players": LISTENERS}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+    streams = [
+        {"station": b.station["name"], "id": b.key[0], "players": len(b.listeners),
+         "buffered_seconds": round(b.buffered, 1), "restarts": b.restarts}
+        for b in BROADCASTS.values()
+    ]  # fmt: skip
+    return web.json_response(
+        {"server": STATIONS.name, "players": LISTENERS, "streams": streams},
+        dumps=lambda o: json.dumps(o, ensure_ascii=False),
+    )
 
 
 # ---------------------------------------------------------------------- UPnP
